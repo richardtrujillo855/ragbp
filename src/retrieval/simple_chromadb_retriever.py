@@ -1,10 +1,8 @@
 from typing import List, Tuple, Optional
-import chromadb
 from llama_index.core import VectorStoreIndex  # type: ignore
-from llama_index.vector_stores.chroma import ChromaVectorStore  # type: ignore
-from llama_index.core.retrievers import AutoMergingRetriever  # type: ignore
 from src.embeddings.base import BaseEmbedding as CustomBaseEmbedding
 from src.retrieval.embedding_adapter import LlamaIndexEmbeddingAdapter
+from src.vectordb.chromadb.manager import ChromaDBManager
 from src.chromadb.config import db_path
 
 
@@ -15,39 +13,36 @@ class SimpleChromaDBRetriever:
 		self.embedding = embedding
 		self.chromadb_db_path = chromadb_db_path or db_path
 		self.collection_name = collection_name
-		self.client = None
-		self.collection = None
+		
+		# Initialize ChromaDB manager ONCE
+		self.chroma_manager = ChromaDBManager(
+			db_path=self.chromadb_db_path,
+			collection_name=self.collection_name
+		)
+		
+		# Get reusable components
+		self.collection = self.chroma_manager.get_collection()
+		self.vector_store = self.chroma_manager.get_vector_store()
+		self.embed_adapter = LlamaIndexEmbeddingAdapter(self.embedding)
+		
 		self.index = None
 		self.retriever = None
 		
 	def _ensure_connection(self):
-		"""Ensure ChromaDB connection and LlamaIndex setup."""
-		if self.client is None:
-			import os
-			os.makedirs(self.chromadb_db_path, exist_ok=True)
-			self.client = chromadb.PersistentClient(path=self.chromadb_db_path)
-			
-		if self.collection is None:
+		"""Ensure LlamaIndex index and retriever are set up."""
+		if self.index is None:
 			try:
-				self.collection = self.client.get_collection(name=self.collection_name)
-			except Exception:
-				# Collection doesn't exist
-				self.collection = None
-				return
+				# Create index from existing vector store
+				self.index = VectorStoreIndex.from_vector_store(
+					vector_store=self.vector_store,
+					embed_model=self.embed_adapter
+				)
 				
-		if self.index is None and self.collection is not None:
-			# Set up LlamaIndex components - no StorageContext needed
-			vector_store = ChromaVectorStore(chroma_collection=self.collection)
-			embed_adapter = LlamaIndexEmbeddingAdapter(self.embedding)
-			
-			# Create index from existing vector store
-			self.index = VectorStoreIndex.from_vector_store(
-				vector_store=vector_store,
-				embed_model=embed_adapter
-			)
-			
-			# Create base retriever (AutoMergingRetriever needs StorageContext, so use base retriever)
-			self.retriever = self.index.as_retriever(similarity_top_k=6)
+				# Create base retriever
+				self.retriever = self.index.as_retriever(similarity_top_k=6)
+			except Exception:
+				# Collection might be empty or have issues
+				return
 				
 	def retrieve(self, query: str, top_k: int = 6, auto_merge: bool = True) -> Tuple[str, List[str]]:
 		"""Retrieve relevant chunks using LlamaIndex retriever."""
